@@ -6,10 +6,14 @@
 //  - 급식: NEIS 교육정보 개방 포털 API
 // ============================================================
 import {
-  firebaseConfig, TEACHER_EMAIL, NEIS, ACADEMIC_CALENDAR_URL,
+  firebaseConfig, TEACHER_EMAIL, NEIS, ACADEMIC_CALENDAR_URL, BOARD_ID,
 } from "./config.js";
 
 const $ = (id) => document.getElementById(id);
+
+// 사이트별 데이터 분리: 원본(BOARD_ID "")은 기존 이름 그대로, 복제본은 앞에 사이트 이름을 붙임
+const DOC_PREFIX = BOARD_ID ? `${BOARD_ID}_` : "";           // Firestore 단일 문서 이름
+const lsKey = (k) => (BOARD_ID ? `${BOARD_ID}.${k}` : k);    // 이 기기의 저장 키
 
 // ---------- 공용 유틸 ----------
 function ymd(d) {
@@ -72,6 +76,8 @@ function showView(name) {
     const active = document.querySelector(".tool-tab.active")?.dataset.tool || "pick";
     showTool(active);
   }
+  if (name === "attcheck") subscribeAttCheck();
+  updateNoticeBadge(); // 공지 탭을 열면 배지가 사라짐
 }
 
 // ============================================================
@@ -157,7 +163,7 @@ async function login() {
 //               · checklist_memos {memos: {항목id: {번호: 비고}}}
 //  - 학생은 선생님이 나눠준 학급 링크(…/#k=코드)로 한 번 접속하면 이 기기에 코드가 저장됨
 // ============================================================
-const CLASS_KEY_STORE = "classboard.classKey";
+const CLASS_KEY_STORE = lsKey("classboard.classKey");
 const CLASS_DOCS = ["attendance", "roster", "checklists"];
 let classKey = readStoredClassKey();
 let classUnsubs = [];
@@ -184,7 +190,7 @@ function newClassKey() {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => abc[b & 63]).join("");
 }
 const classDoc = (name, key = classKey) => fb.fs.doc(fb.db, "classboard_class", `${key}_${name}`);
-const teacherDoc = (name) => fb.fs.doc(fb.db, "classboard_teacher", name);
+const teacherDoc = (name) => fb.fs.doc(fb.db, "classboard_teacher", `${DOC_PREFIX}${name}`);
 
 // 학생 화면용 이름 가리기: ○○ → 김*수, 이수 → 이*, 남궁민수 → 남**수 ("(명단 외)" 같은 안내는 그대로)
 function maskName(name) {
@@ -273,6 +279,7 @@ function teardownTeacherData() {
 
 // 예전 공개 문서(classboard/attendance·roster·checklists)를 우리 반 전용 공간으로 옮기고 삭제
 async function migrateLegacyClassData() {
+  if (BOARD_ID) return; // 복제본은 원본의 예전 문서를 가져오지 않음
   const { doc, getDoc, setDoc, deleteDoc } = fb.fs;
   const olds = await Promise.all(CLASS_DOCS.map((id) => getDoc(doc(fb.db, "classboard", id))));
   if (!olds.some((s) => s.exists())) return;
@@ -366,13 +373,50 @@ let notices = [];
 let noticesLoadFailed = false;
 let editingNoticeId = null;
 
+// ---------- 새 공지 배지 ----------
+// 마지막으로 본 공지 시각을 기기에 저장하고, 그보다 새로운 공지 수를 탭에 표시
+const NOTICE_SEEN_KEY = lsKey("classboard.noticeSeenAt");
+function storedNoticeSeen() {
+  try { return localStorage.getItem(NOTICE_SEEN_KEY); } catch { return null; }
+}
+function markNoticesSeen() {
+  const latest = notices.reduce((max, n) => Math.max(max, n.createdAt || 0), 0);
+  const prev = Number(storedNoticeSeen()) || 0;
+  try { localStorage.setItem(NOTICE_SEEN_KEY, String(Math.max(prev, latest))); } catch { /* 저장이 막힌 기기는 배지를 띄우지 않음 */ }
+}
+let noticesSnapshotReady = false; // 공지 목록을 한 번이라도 받은 뒤에만 배지를 계산
+function updateNoticeBadge() {
+  if (!noticesSnapshotReady) return;
+  if (!$("view-notice").classList.contains("hidden")) markNoticesSeen();
+  const seen = storedNoticeSeen();
+  const fresh = seen === null ? 0 : notices.filter((n) => (n.createdAt || 0) > Number(seen)).length;
+  const badge = $("notice-badge");
+  badge.textContent = fresh > 9 ? "9+" : String(fresh);
+  badge.classList.toggle("hidden", fresh === 0);
+}
+
+// http(s) 주소만 허용 (javascript: 등은 차단). 'forms.gle/..'처럼 주소만 적으면 https를 붙임
+function safeHttpUrl(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) s = `https://${s}`;
+  try {
+    const u = new URL(s);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : "";
+  } catch { return ""; }
+}
+
 function subscribeNotices() {
   const { collection, onSnapshot } = fb.fs;
   onSnapshot(collection(fb.db, "classboard_notices"),
     (snap) => {
-      notices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      notices = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .filter((n) => (n.board || "") === BOARD_ID); // 사이트별 공지
       noticesLoadFailed = false;
+      noticesSnapshotReady = true;
+      if (storedNoticeSeen() === null) markNoticesSeen(); // 처음 방문: 지금까지의 공지는 읽은 것으로
       renderNotices();
+      updateNoticeBadge();
     },
     (err) => {
       console.error("공지 불러오기 실패", err);
@@ -419,6 +463,9 @@ function renderNotices() {
       ? `<div class="notice-items">📎 ${n.items.map((i) => `<span class="notice-item-chip">${escapeHtml(i)}</span>`).join("")}</div>`
       : "";
     const created = n.createdAt ? new Date(n.createdAt).toLocaleDateString("ko-KR") : "";
+    const link = safeHttpUrl(n.link);
+    const linkBtn = link
+      ? `<a class="btn btn-ghost btn-sm notice-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">🔗 관련 링크 열기</a>` : "";
     const editBtn = isTeacher
       ? `<button class="btn btn-ghost btn-sm" data-edit="${n.id}">✏️ 수정</button>` : "";
     return `<div class="notice-card ${n.pinned ? "pinned" : ""}">
@@ -430,7 +477,7 @@ function renderNotices() {
       ${items}
       <div class="notice-foot">
         <span class="notice-date">${created} 등록</span>
-        <span class="spacer"></span>${editBtn}
+        <span class="spacer"></span>${linkBtn}${editBtn}
       </div>
     </div>`;
   }).join("");
@@ -446,6 +493,7 @@ function openNoticeModal(id = null) {
   $("nt-body").value = n?.body || "";
   $("nt-deadline").value = n?.deadline || "";
   $("nt-items").value = (n?.items || []).join(", ");
+  $("nt-link").value = n?.link || "";
   $("nt-pinned").checked = !!n?.pinned;
   $("nt-delete").classList.toggle("hidden", !n);
   $("nt-save").textContent = n ? "저장" : "등록";
@@ -456,10 +504,14 @@ async function saveNotice() {
   const title = $("nt-title").value.trim();
   const body = $("nt-body").value.trim();
   if (!title) { toast("제목을 입력해 주세요"); return; }
+  const linkRaw = $("nt-link").value.trim();
+  const link = safeHttpUrl(linkRaw);
+  if (linkRaw && !link) { toast("링크 주소를 확인해 주세요 (http 또는 https 주소)", 4000); return; }
   const data = {
     title, body,
     deadline: $("nt-deadline").value || null,
     items: $("nt-items").value.split(",").map((s) => s.trim()).filter(Boolean),
+    link: link || null,
     pinned: $("nt-pinned").checked,
   };
   const { doc, collection, addDoc, updateDoc } = fb.fs;
@@ -467,7 +519,7 @@ async function saveNotice() {
     if (editingNoticeId) {
       await updateDoc(doc(fb.db, "classboard_notices", editingNoticeId), data);
     } else {
-      await addDoc(collection(fb.db, "classboard_notices"), { ...data, createdAt: Date.now() });
+      await addDoc(collection(fb.db, "classboard_notices"), { ...data, board: BOARD_ID, createdAt: Date.now() });
     }
     $("notice-modal").classList.add("hidden");
     toast("공지가 저장되었습니다 📢");
@@ -619,7 +671,7 @@ function allEvents() {
 
 function subscribeClassEvents() {
   const { doc, onSnapshot } = fb.fs;
-  onSnapshot(doc(fb.db, "classboard", "events"),
+  onSnapshot(doc(fb.db, "classboard", `${DOC_PREFIX}events`),
     (snap) => {
       classEvents = (snap.exists() && Array.isArray(snap.data().events)) ? snap.data().events : [];
       if (calLoaded) renderCalendar();
@@ -642,7 +694,7 @@ function openEventModal(id = null, presetDate = null) {
 async function saveClassEvents(next, doneMsg) {
   const { doc, setDoc } = fb.fs;
   try {
-    await setDoc(doc(fb.db, "classboard", "events"), {
+    await setDoc(doc(fb.db, "classboard", `${DOC_PREFIX}events`), {
       events: next,
       updatedAt: new Date().toISOString(),
     });
@@ -998,6 +1050,8 @@ function subscribeRoster() {
 function applyRoster() {
   roster = (isTeacher && rosterFull) ? rosterFull : rosterMasked;
   renderRoster();
+  if (acActive()) subscribeAttCheck(); // 명단이 바뀌면 서명 칸도 다시 맞춤
+  else renderAttCheck();
 }
 // 교사 화면: 학생이 가린 이름으로 낸 응답도 번호로 실명을 찾아 보여 줌
 function teacherName(no, fallback) {
@@ -1294,7 +1348,7 @@ let svDraft = [];   // 설문 만들기 모달의 질문 목록
 
 function subscribeSurveys() {
   const { doc, onSnapshot } = fb.fs;
-  onSnapshot(doc(fb.db, "classboard", "surveys"),
+  onSnapshot(doc(fb.db, "classboard", `${DOC_PREFIX}surveys`),
     (snap) => {
       surveys = (snap.exists() && Array.isArray(snap.data().items)) ? snap.data().items : [];
       if (!surveys.some((s) => s.id === activeSurveyId)) activeSurveyId = null;
@@ -1307,12 +1361,13 @@ function subscribeSurveyResponses() {
   const { collection, onSnapshot, query, orderBy } = fb.fs;
   const q = query(collection(fb.db, "classboard_survey_responses"), orderBy("createdAt", "asc"));
   surveyRespUnsub = onSnapshot(q, (snap) => {
-    surveyResponses = snap.docs.map((d) => ({ rid: d.id, ...d.data() }));
+    surveyResponses = snap.docs.map((d) => ({ rid: d.id, ...d.data() }))
+      .filter((r) => (r.board || "") === BOARD_ID); // 사이트별 응답
     renderSurveys();
   }, (err) => console.error("설문 응답 불러오기 실패", err));
 }
 
-const surveyAnsweredKey = (id) => `classboard.survey.${id}`;
+const surveyAnsweredKey = (id) => lsKey(`classboard.survey.${id}`);
 
 function renderSurveys() {
   const listEl = $("survey-list");
@@ -1419,7 +1474,7 @@ function bindSurveyForm(sv) {
     try {
       const { collection, addDoc, serverTimestamp } = fb.fs;
       await addDoc(collection(fb.db, "classboard_survey_responses"), {
-        surveyId: sv.id, no, name, answers, createdAt: serverTimestamp(),
+        surveyId: sv.id, no, name, answers, board: BOARD_ID, createdAt: serverTimestamp(),
       });
       localStorage.setItem(surveyAnsweredKey(sv.id), "1");
       renderSurveys();
@@ -1512,7 +1567,7 @@ async function deleteSurvey(id) {
 async function saveSurveys() {
   const { doc, setDoc } = fb.fs;
   try {
-    await setDoc(doc(fb.db, "classboard", "surveys"), {
+    await setDoc(doc(fb.db, "classboard", `${DOC_PREFIX}surveys`), {
       items: surveys,
       updatedAt: new Date().toISOString(),
     });
@@ -1696,7 +1751,7 @@ function tmReset() {
 }
 
 // ---- 디데이 (이 기기에만 저장) ----
-const DDAY_KEY = "classboard.ddays";
+const DDAY_KEY = lsKey("classboard.ddays");
 function loadDdays() {
   try { return JSON.parse(localStorage.getItem(DDAY_KEY)) || []; } catch { return []; }
 }
@@ -1817,7 +1872,7 @@ function rollDice() {
 }
 
 // ---- 점수판 (기기별 저장) ----
-const SCORE_KEY = "classboard.scores";
+const SCORE_KEY = lsKey("classboard.scores");
 function loadScores() { try { return JSON.parse(localStorage.getItem(SCORE_KEY)) || []; } catch { return []; } }
 function saveScores(arr) { localStorage.setItem(SCORE_KEY, JSON.stringify(arr)); }
 function renderScores() {
@@ -2204,7 +2259,7 @@ async function sendSecret() {
   try {
     const { collection, addDoc, serverTimestamp } = fb.fs;
     await addDoc(collection(fb.db, "classboard_messages"), {
-      text, createdAt: serverTimestamp(),
+      text, board: BOARD_ID, createdAt: serverTimestamp(),
     });
     $("secret-text").value = "";
     $("secret-count").textContent = "0 / 1000";
@@ -2223,11 +2278,12 @@ function subscribeSecrets() {
   const q = query(collection(fb.db, "classboard_messages"), orderBy("createdAt", "desc"));
   secretsUnsub = onSnapshot(q, (snap) => {
     const list = $("secret-list");
-    if (snap.empty) {
+    const docs = snap.docs.filter((d) => (d.data().board || "") === BOARD_ID); // 사이트별 메시지
+    if (!docs.length) {
       list.innerHTML = `<div class="empty-state">아직 받은 메시지가 없습니다.</div>`;
       return;
     }
-    list.innerHTML = snap.docs.map((d) => {
+    list.innerHTML = docs.map((d) => {
       const m = d.data();
       const when = m.createdAt?.toDate
         ? m.createdAt.toDate().toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })
@@ -2254,6 +2310,258 @@ function subscribeSecrets() {
 // ============================================================
 //  시작
 // ============================================================
+// ============================================================
+//  출결 체크 — 담임이 날짜·교시별로 미인정 결석·지각·조퇴를 입력하고,
+//  해당 학생의 학부모가 스마트폰에 손으로 서명하면 그 서명 이미지가 게시판에 남음
+//  - 상태: classboard_class/{학급코드}_check_{날짜}_{교시}   {marks: {번호: 상태}, updatedAt}  (교사만 쓰기)
+//  - 서명: classboard_class/{학급코드}_sign_{날짜}_{교시}_{번호}  {img, signedAt}  (학부모는 만들기만 가능)
+//  이름은 저장하지 않고, 화면에서 명단(교사: 실명 / 학부모: 가린 이름)과 번호로 맞춰 보여 줌
+// ============================================================
+const AC_STATUSES = ["미인정결석", "미인정지각", "미인정조퇴"];
+const AC_CLASS = { 미인정결석: "absent", 미인정지각: "late", 미인정조퇴: "leave" };
+let acDate = todayStr();
+let acPeriod = "1";
+let acMarks = {};     // 저장된 상태 (번호 -> 상태)
+let acDraft = {};     // 교사가 고르는 중인 상태
+let acDirty = false;  // 저장 안 된 변경이 있음
+let acSigs = {};      // 번호 -> 서명 이미지 (data URL)
+let acUnsubs = [];
+let acSigNo = null;   // 서명 중인 번호
+let acInk = false;    // 캔버스에 글씨가 한 번이라도 그려졌는지
+let acDrawing = false;
+let acLast = null;
+
+const acId = (date, period, no = null) =>
+  no == null ? `check_${date}_${period}` : `sign_${date}_${period}_${no}`;
+const acActive = () => !$("view-attcheck").classList.contains("hidden");
+
+function acLabel() {
+  const [, m, d] = acDate.split("-").map(Number);
+  return `${m}월 ${d}일 (${DOW[parseYmd(acDate).getDay()]}) · ${acPeriod}교시`;
+}
+
+function acResetDraft() {
+  acDirty = false;
+  acDraft = {};
+}
+
+function subscribeAttCheck() {
+  acUnsubs.forEach((u) => u());
+  acUnsubs = [];
+  acSigs = {};
+  if (!classKey) { renderAttCheck(); return; }
+  const { onSnapshot } = fb.fs;
+  acUnsubs.push(onSnapshot(classDoc(acId(acDate, acPeriod)),
+    (snap) => {
+      acMarks = (snap.exists() && snap.data().marks) || {};
+      if (!acDirty) acDraft = { ...acMarks };
+      renderAttCheck();
+    },
+    (err) => console.error("출결 체크 불러오기 실패", err)));
+  // 학부모 서명: 명단 번호마다 문서 하나 (목록 조회 없이 문서 이름으로 읽음)
+  for (const s of roster) {
+    acUnsubs.push(onSnapshot(classDoc(acId(acDate, acPeriod, s.no)),
+      (snap) => {
+        if (snap.exists() && snap.data().img) acSigs[s.no] = snap.data().img;
+        else delete acSigs[s.no];
+        renderAttCheck();
+      },
+      () => {}));
+  }
+  renderAttCheck();
+}
+
+function renderAttCheck() {
+  const wrap = $("ac-content");
+  if (!wrap) return;
+  $("ac-date").value = acDate;
+  $("ac-period").value = acPeriod;
+  $("ac-label").textContent = acLabel();
+  $("ac-save").classList.toggle("hidden", !(isTeacher && classKey && roster.length));
+  if (!classKey) { wrap.innerHTML = classLockedHtml(); return; }
+  if (!roster.length) {
+    wrap.innerHTML = `<div class="empty-state">등록된 명단이 없습니다.${isTeacher ? "<br/><b>👥 명단 등록</b>을 먼저 해 주세요." : "<br/>선생님이 명단을 등록하면 표시됩니다."}</div>`;
+    return;
+  }
+  const marks = isTeacher ? acDraft : acMarks;
+  const rows = roster.map((s) => {
+    const no = String(s.no);
+    const st = marks[no] || "";
+    const signed = acSigs[s.no];
+    const name = escapeHtml(s.name);
+    const status = isTeacher
+      ? `<select class="ac-select" data-no="${no}" aria-label="${name} 출결">
+           <option value="">정상</option>${AC_STATUSES.map((x) => `<option${x === st ? " selected" : ""}>${x}</option>`).join("")}
+         </select>`
+      : (st ? `<span class="ac-badge ${AC_CLASS[st]}">${st}</span>` : `<span class="muted small">이상 없음</span>`);
+    let sign = "";
+    if (st && signed) {
+      sign = `<img class="ac-sig" src="${escapeHtml(signed)}" alt="${name} 서명" />`
+        + (isTeacher ? ` <button class="btn btn-ghost btn-sm" data-unsign="${no}">지우기</button>` : "");
+    } else if (st) {
+      sign = isTeacher
+        ? `<span class="muted small">서명 대기</span>`
+        : `<button class="btn btn-primary btn-sm" data-sign="${no}">✍️ 서명하기</button>`;
+    }
+    return `<tr><td>${s.no}</td><td>${name}</td><td>${status}</td><td>${sign}</td></tr>`;
+  }).join("");
+  const dirtyNote = isTeacher && acDirty ? `<p class="muted small" style="margin-top:10px;">바뀐 내용이 있어요. 💾 저장을 눌러 주세요.</p>` : "";
+  wrap.innerHTML = `<div class="ac-wrap"><table class="ac-table">
+      <thead><tr><th>번호</th><th>이름</th><th>출결</th><th>학부모 서명</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>${dirtyNote}`;
+}
+
+function acOnSelect(e) {
+  const sel = e.target.closest("select[data-no]");
+  if (!sel) return;
+  if (sel.value) acDraft[sel.dataset.no] = sel.value;
+  else delete acDraft[sel.dataset.no];
+  acDirty = JSON.stringify(acDraft) !== JSON.stringify(acMarks);
+  renderAttCheck();
+}
+
+async function acSave() {
+  const btn = $("ac-save");
+  btn.disabled = true;
+  try {
+    await fb.fs.setDoc(classDoc(acId(acDate, acPeriod)),
+      { date: acDate, period: acPeriod, marks: acDraft, updatedAt: new Date().toISOString() });
+    acMarks = { ...acDraft };
+    acDirty = false;
+    toast("출결 체크를 저장했습니다 ✅");
+  } catch (e) {
+    console.error(e);
+    toast("저장 실패 — 교사 로그인과 Firestore 규칙을 확인해 주세요", 5000);
+  } finally {
+    btn.disabled = false;
+    renderAttCheck();
+  }
+}
+
+// ---- 서명 ----
+function acClearCanvas() {
+  const c = $("sign-canvas");
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, c.width, c.height);
+  g.lineWidth = 7;
+  g.lineCap = "round";
+  g.lineJoin = "round";
+  g.strokeStyle = "#1d2433";
+  acInk = false;
+}
+
+function acOpenSign(no) {
+  acSigNo = no;
+  const name = roster.find((s) => String(s.no) === String(no))?.name || "";
+  $("sign-title").textContent = `✍️ ${no}번 ${name} · ${acLabel()}`;
+  acClearCanvas();
+  $("sign-modal").classList.remove("hidden");
+}
+
+function acPoint(e) {
+  const c = $("sign-canvas");
+  const r = c.getBoundingClientRect();
+  return [(e.clientX - r.left) * (c.width / r.width), (e.clientY - r.top) * (c.height / r.height)];
+}
+
+// 서명을 480×192 PNG(없으면 JPEG)로 줄여 문자열로 만듦 — 문서 크기 제한(약 1MiB) 안에 들도록
+function acExportSign() {
+  const out = document.createElement("canvas");
+  out.width = 480;
+  out.height = 192;
+  const g = out.getContext("2d");
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, out.width, out.height);
+  g.drawImage($("sign-canvas"), 0, 0, out.width, out.height);
+  let url = out.toDataURL("image/png");
+  if (url.length > 290000) url = out.toDataURL("image/jpeg", 0.8);
+  return url;
+}
+
+async function acSaveSign() {
+  if (!acInk) { toast("서명을 먼저 해 주세요 ✍️"); return; }
+  const btn = $("sign-save");
+  btn.disabled = true;
+  try {
+    // 만들기만 허용되므로, 이미 서명된 칸은 덮어쓰지 못함
+    await fb.fs.setDoc(classDoc(acId(acDate, acPeriod, acSigNo)),
+      { img: acExportSign(), signedAt: Date.now() });
+    $("sign-modal").classList.add("hidden");
+    toast("서명이 저장되었습니다 ✍️");
+  } catch (e) {
+    console.error(e);
+    toast("서명을 저장하지 못했습니다. 이미 서명되어 있거나 연결을 확인해 주세요.", 5000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function acRemoveSign(no) {
+  if (!isTeacher || !confirm(`${no}번 서명을 지울까요?`)) return;
+  try {
+    await fb.fs.deleteDoc(classDoc(acId(acDate, acPeriod, no)));
+    toast("서명을 지웠습니다");
+  } catch (e) {
+    console.error(e);
+    toast("삭제 실패 — 교사 로그인을 확인해 주세요", 4000);
+  }
+}
+
+function bindAttCheck() {
+  $("ac-date").addEventListener("change", (e) => {
+    acDate = e.target.value || todayStr();
+    acResetDraft();
+    subscribeAttCheck();
+  });
+  $("ac-period").addEventListener("change", (e) => {
+    acPeriod = e.target.value;
+    acResetDraft();
+    subscribeAttCheck();
+  });
+  $("ac-today").addEventListener("click", () => {
+    acDate = todayStr();
+    acResetDraft();
+    subscribeAttCheck();
+  });
+  $("ac-save").addEventListener("click", acSave);
+
+  const wrap = $("ac-content");
+  wrap.addEventListener("change", acOnSelect);
+  wrap.addEventListener("click", (e) => {
+    const signBtn = e.target.closest("[data-sign]");
+    if (signBtn) return acOpenSign(signBtn.dataset.sign);
+    const unsignBtn = e.target.closest("[data-unsign]");
+    if (unsignBtn) acRemoveSign(unsignBtn.dataset.unsign);
+  });
+
+  const c = $("sign-canvas");
+  c.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    acDrawing = true;
+    c.setPointerCapture(e.pointerId);
+    acLast = acPoint(e);
+  });
+  c.addEventListener("pointermove", (e) => {
+    if (!acDrawing) return;
+    const [x, y] = acPoint(e);
+    const g = c.getContext("2d");
+    g.beginPath();
+    g.moveTo(acLast[0], acLast[1]);
+    g.lineTo(x, y);
+    g.stroke();
+    acLast = [x, y];
+    acInk = true;
+  });
+  const endDraw = () => { acDrawing = false; };
+  c.addEventListener("pointerup", endDraw);
+  c.addEventListener("pointercancel", endDraw);
+
+  $("sign-clear").addEventListener("click", acClearCanvas);
+  $("sign-cancel").addEventListener("click", () => $("sign-modal").classList.add("hidden"));
+  $("sign-save").addEventListener("click", acSaveSign);
+}
+
 function bindEvents() {
   $("login-btn").addEventListener("click", login);
   $("logout-btn").addEventListener("click", () => fb?.authMod.signOut(fb.auth));
@@ -2415,6 +2723,7 @@ async function main() {
   initTheme();
   initTabs();
   bindEvents();
+  bindAttCheck();
   await loadCalendarData();   // 출결 화면의 휴일 표시에도 사용
   renderAttendance();
   try {
